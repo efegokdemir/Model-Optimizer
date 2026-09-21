@@ -463,9 +463,11 @@ class TestDFlash2Export:
             cfg = json.load(f)
 
         assert cfg["architectures"] == ["DFlash2DraftModel"]
-        # Both emitted by the published-contract commit and read by the vLLM loader:
-        # is_causal top-level, block_size inside dflash_config as well as at the top.
+        # Emitted by the published-contract commit and read by the vLLM loader. Assert the
+        # top-level block_size too, not just the nested one: DFlash2Exporter derives the
+        # nested value FROM the top-level, so a wrong top-level passes the nested check.
         assert cfg["is_causal"] is False
+        assert cfg["block_size"] == BLOCK_SIZE
         dflash_config = cfg["dflash_config"]
         assert dflash_config["block_size"] == BLOCK_SIZE
         assert dflash_config["projector_type"] == "dflash2"
