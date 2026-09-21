@@ -40,7 +40,11 @@ from modelopt.torch.speculative.plugins.modeling_dflash import (
     DFlashModule,
     _IdentitySublayerWrapper,
 )
-from modelopt.torch.speculative.plugins.modeling_dflash2 import DFlash2Module, DFlashGroupedConv
+from modelopt.torch.speculative.plugins.modeling_dflash2 import (
+    CandidateSelector,
+    DFlash2Module,
+    DFlashGroupedConv,
+)
 
 BLOCK_SIZE = 4
 NUM_DRAFT_LAYERS = 2
@@ -175,22 +179,35 @@ class TestDFlashGroupedConv:
             hidden_size=hidden_size, block_size=BLOCK_SIZE, taps=taps, group_size=CONV_GROUP_SIZE
         ).double()
 
-    def test_identity_at_initialization(self):
-        """With the dynamic kernel zeroed, the identity base kernel is a no-op.
+    def _trained_conv(self, **kwargs):
+        """A conv whose dynamic kernel is non-zero, i.e. what training produces.
 
-        This is what makes enabling DFlash2 a stable extension of a DFlash backbone
-        rather than a perturbation of it.
+        The default construction is an exact identity, so the structural assertions
+        below would pass vacuously on it.
+        """
+        conv = self._conv(**kwargs)
+        with torch.no_grad():
+            torch.nn.init.normal_(conv.kernel_projection.weight, std=0.5)
+        return conv
+
+    def test_identity_at_initialization(self):
+        """A freshly built conv is an exact identity -- no manual zeroing needed.
+
+        Both halves start as a no-op: the base kernel is an identity and
+        ``kernel_projection`` is zero-initialized. This is what makes enabling
+        DFlash2 a stable extension of a DFlash backbone rather than a perturbation
+        of it, and it is asserted on the DEFAULT construction so that a change to
+        either half fails here.
         """
         conv = self._conv()
-        with torch.no_grad():
-            conv.kernel_projection.weight.zero_()
+        assert conv.kernel_projection.weight.abs().max() == 0.0
         x = torch.randn(2, SEQ_LEN, 32, dtype=torch.double)
         out = conv.finish(*conv.prepare(x))
-        assert torch.allclose(out, x, atol=1e-12)
+        assert torch.equal(out, x)
 
     def test_taps_do_not_cross_the_block_boundary(self):
         """Perturbing the last position of a block leaves later blocks untouched."""
-        conv = self._conv()
+        conv = self._trained_conv()
         x = torch.randn(2, SEQ_LEN, 32, dtype=torch.double)
         baseline = conv.finish(*conv.prepare(x))
 
@@ -207,7 +224,7 @@ class TestDFlashGroupedConv:
         This is the point of the convolution: it injects the sequential dependency the
         parallel backbone lacks, without letting a position see the future.
         """
-        conv = self._conv()
+        conv = self._trained_conv()
         x = torch.randn(2, SEQ_LEN, 32, dtype=torch.double)
         baseline = conv.finish(*conv.prepare(x))
 
@@ -241,12 +258,46 @@ class TestDFlash2Forward:
         out.loss.backward()
 
         module = model.dflash_module
+        selector = module.candidate_selector
         for grad in (
-            module.candidate_selector.predecessor_codebook.grad,
-            module.candidate_selector.successor_codebook.grad,
+            selector.successor_codebook.grad,
             module.layers[0].attention_conv.base_kernel.grad,
             module.layers[0].mlp_conv.kernel_projection.weight.grad,
             module.fc.weight.grad,
+        ):
+            assert grad is not None and torch.isfinite(grad).all()
+            assert grad.abs().sum() > 0
+
+        # The zero-initialized ``successor_codebook`` is one factor of a bilinear form,
+        # so on the FIRST step the other two factors get exactly zero gradient. This is
+        # a one-step delay, not a dead branch: the assertions below show they train as
+        # soon as ``successor_codebook`` moves off zero. The convolution has no such
+        # delay -- its delta is added to a non-zero base kernel, hence the grad above.
+        for grad in (selector.predecessor_codebook.grad, selector.hidden_projection.weight.grad):
+            assert grad is not None and torch.isfinite(grad).all()
+            assert grad.abs().sum() == 0
+
+    def test_selector_factors_train_once_the_successor_codebook_moves(self):
+        """After the first step the whole bilinear selector receives gradient.
+
+        Guards the zero-init of ``successor_codebook`` against becoming a permanently
+        dead branch rather than the intended one-step warm start.
+        """
+        model = get_tiny_llama(num_hidden_layers=4)
+        mtsp.convert(model, [("dflash", _get_dflash2_config())])
+        model.train()
+
+        selector = model.dflash_module.candidate_selector
+        with torch.no_grad():  # stand in for the first optimizer step
+            torch.nn.init.normal_(selector.successor_codebook, std=0.02)
+
+        input_ids, attention_mask, labels = _make_batch(model.dflash_config.vocab_size)
+        model(input_ids=input_ids, attention_mask=attention_mask, labels=labels).loss.backward()
+
+        for grad in (
+            selector.predecessor_codebook.grad,
+            selector.successor_codebook.grad,
+            selector.hidden_projection.weight.grad,
         ):
             assert grad is not None and torch.isfinite(grad).all()
             assert grad.abs().sum() > 0
@@ -258,10 +309,13 @@ class TestDFlash2Forward:
         model.train()
 
         input_ids, attention_mask, labels = _make_batch(model.dflash_config.vocab_size)
-        model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-        metrics = model._selector_metrics
+        out = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+        # Carried out on the forward output, not left on a private attribute, so the
+        # trainer can log them; and kept as tensors to avoid a per-step CPU-GPU sync.
+        metrics = out["selector_metrics"]
         for key in ("selector_accuracy", "selector_coverage"):
-            assert 0.0 <= metrics[key] <= 1.0
+            assert torch.is_tensor(metrics[key])
+            assert 0.0 <= metrics[key].item() <= 1.0
 
     def test_selector_alpha_zero_disables_the_term(self):
         """alpha=0 trains the backbone and convolutions only; the selector gets no grad."""
@@ -314,7 +368,64 @@ class TestDFlash2Forward:
             optimizer.step()
 
         assert out.train_acc[0][0] > 0.9
-        assert model._selector_metrics["selector_accuracy"] > 0.9
+        assert out["selector_metrics"]["selector_accuracy"].item() > 0.9
+
+
+class TestCandidateSelectorAlignment:
+    """Pin the offset convention shared by the training objective and the lattice walk."""
+
+    def _selector(self, vocab=16, rank=4, top_k=3, hidden=8):
+        torch.manual_seed(0)
+        selector = CandidateSelector(
+            hidden_size=hidden, vocab_size=vocab, rank=rank, top_k=top_k, std=0.5
+        ).double()
+        with torch.no_grad():  # a fresh selector is a no-op; give it a real transition
+            torch.nn.init.normal_(selector.successor_codebook, std=0.5)
+        return selector
+
+    def test_greedy_path_position_zero_is_seeded_by_the_anchor(self):
+        """``greedy_path`` position 0 scores against the anchor, i.e. block offset 1.
+
+        ``HFDFlash2Model._compute_loss`` supervises offsets 1..block_size-1 and pairs
+        offset 1 with the anchor's own token. If either side changes its base offset
+        the objective and the walk silently disagree by one position, which a finite
+        decreasing loss does not catch.
+        """
+        selector = self._selector()
+        b, length, k, hidden = 2, 3, 3, 8
+        candidate_ids = torch.randint(0, 16, (b, length, k))
+        unary = torch.randn(b, length, k, dtype=torch.double)
+        hiddens = torch.randn(b, length, hidden, dtype=torch.double)
+        anchor = torch.randint(0, 16, (b,))
+
+        path = selector.greedy_path(candidate_ids, unary, hiddens, anchor)
+
+        expected_first = candidate_ids[:, 0].gather(
+            1,
+            selector.score_candidates(
+                candidate_ids[:, 0], unary[:, 0], hiddens[:, 0], anchor
+            ).argmax(dim=-1, keepdim=True),
+        )[:, 0]
+        assert torch.equal(path[:, 0], expected_first)
+
+    def test_greedy_path_feeds_each_choice_forward(self):
+        """Position n+1 is scored against the token position n actually selected."""
+        selector = self._selector()
+        b, length, k, hidden = 2, 3, 3, 8
+        candidate_ids = torch.randint(0, 16, (b, length, k))
+        unary = torch.randn(b, length, k, dtype=torch.double)
+        hiddens = torch.randn(b, length, hidden, dtype=torch.double)
+        anchor = torch.randint(0, 16, (b,))
+
+        path = selector.greedy_path(candidate_ids, unary, hiddens, anchor)
+
+        expected_second = candidate_ids[:, 1].gather(
+            1,
+            selector.score_candidates(
+                candidate_ids[:, 1], unary[:, 1], hiddens[:, 1], path[:, 0]
+            ).argmax(dim=-1, keepdim=True),
+        )[:, 0]
+        assert torch.equal(path[:, 1], expected_second)
 
 
 class TestDFlash2Export:
@@ -352,7 +463,11 @@ class TestDFlash2Export:
             cfg = json.load(f)
 
         assert cfg["architectures"] == ["DFlash2DraftModel"]
+        # Both emitted by the published-contract commit and read by the vLLM loader:
+        # is_causal top-level, block_size inside dflash_config as well as at the top.
+        assert cfg["is_causal"] is False
         dflash_config = cfg["dflash_config"]
+        assert dflash_config["block_size"] == BLOCK_SIZE
         assert dflash_config["projector_type"] == "dflash2"
         assert dflash_config["conv_kernel_size"] == CONV_KERNEL_SIZE
         assert dflash_config["conv_group_size"] == CONV_GROUP_SIZE

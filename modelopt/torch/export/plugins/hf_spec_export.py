@@ -642,8 +642,9 @@ class DFlash2Exporter(DFlashExporter):
                 "block_size": config["block_size"],
             }
         )
-        # Published DFlash2 checkpoints state causality explicitly rather than
-        # leaving it to be inferred from layer_types. Only set it when the SWA
-        # block above has not already written a `causal` entry.
-        config.setdefault("is_causal", config["dflash_config"].get("causal", False))
+        # vLLM reads is_causal from the TOP level, and the published DFlash2 checkpoints
+        # state it explicitly rather than leaving it to be inferred from layer_types.
+        # Mirror dflash_config.causal, which DFlashExporter writes unconditionally from
+        # dflash_draft_attention; no parent writes a top-level is_causal.
+        config["is_causal"] = config["dflash_config"]["causal"]
         return config

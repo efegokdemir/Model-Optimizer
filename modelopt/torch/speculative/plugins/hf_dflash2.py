@@ -73,6 +73,22 @@ class HFDFlash2Model(HFDFlashModel):
             )
         super().modify(config)
         self.dflash_selector_loss_alpha = getattr(config, "dflash_selector_loss_alpha", 1.0)
+        self._selector_metrics = None
+
+    def forward(self, *args, **kwargs):
+        """Run the DFlash training forward and attach the candidate-selector metrics.
+
+        The variant is the objective, so the pipeline above it is inherited verbatim;
+        this only carries out what ``_compute_loss`` produced. Without it
+        ``selector_coverage`` -- the only signal distinguishing a selector that is
+        choosing from one being handed the gold token -- never reaches the logs.
+        """
+        self._selector_metrics = None
+        outputs = super().forward(*args, **kwargs)
+        if self._selector_metrics is not None:
+            outputs["selector_metrics"] = self._selector_metrics
+            self._selector_metrics = None
+        return outputs
 
     def get_exporter(self):
         """Get the exporter for the DFlash2 draft model."""
@@ -131,7 +147,9 @@ class HFDFlash2Model(HFDFlashModel):
                 (chosen == gold_slot.reshape(-1)).float() * flat_weights
             ).sum() / denominator
             coverage = (gold_in_topk.reshape(-1).float() * flat_weights).sum() / denominator
-        return loss, accuracy.item(), coverage.item()
+        # Detached tensors, not Python scalars: .item() would force a CPU-GPU sync on
+        # every training step. The trainer converts them at the logging boundary.
+        return loss, accuracy.detach(), coverage.detach()
 
     def _compute_loss(
         self,
@@ -187,9 +205,14 @@ class HFDFlash2Model(HFDFlashModel):
             loss_mask.unsqueeze(1).expand(-1, n_blocks, -1), 2, safe_label_indices
         )
 
-        # Teacher-forced predecessor of block position k is the real token at anchor+k-1;
-        # position 0's predecessor is the anchor itself, matching the serving-side walk
-        # which starts from the last verified token.
+        # Teacher-forced predecessor of block position k is the real token at anchor+k-1.
+        # Only offsets 1..block_size-1 are supervised (weight_mask zeroes slot 0), so the
+        # first supervised position, k=1, has the anchor's own token as its predecessor.
+        # Slot 0's entry here resolves to anchor-1 and never contributes.
+        #
+        # This is the train/serve contract: CandidateSelector.greedy_path seeds its walk
+        # from the anchor token, so ITS position 0 corresponds to block offset 1. A caller
+        # that hands greedy_path the full 0..block_size-1 candidate set is off by one.
         predecessor_ids = torch.gather(expanded_ids, 2, (safe_label_indices - 1).clamp(min=0))
 
         selector_loss, selector_accuracy, selector_coverage = self._selector_loss(
